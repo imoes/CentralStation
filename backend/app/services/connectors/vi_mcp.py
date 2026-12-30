@@ -56,6 +56,27 @@ def lies_body(body: str) -> dict:
     return json.loads(zeilen[-1])
 
 
+def normalisiere_vorher(antwort: Any) -> Any:
+    """vi_before-Antwort einmal am Client-Rand auf englische Schlüssel normalisieren.
+
+    Vor 0.87.0: vorher_id/hinweise/zugriff.gezeigt. 0.87.0: die deutschen
+    Top-Level-Aliasse enthalten bereits englische verschachtelte Schlüssel.
+    Die englischen Felder haben bei Anwesenheit Vorrang — auch wenn sie leer sind.
+    """
+    if not isinstance(antwort, dict):
+        return antwort
+    ergebnis = dict(antwort)
+    ergebnis.setdefault("before_id", antwort.get("vorher_id"))
+    hinweise = antwort.get("hints", antwort.get("hinweise"))
+    ergebnis["hints"] = hinweise if isinstance(hinweise, list) else []
+    zugriff = antwort.get("before", antwort.get("zugriff"))
+    zugriff = dict(zugriff) if isinstance(zugriff, dict) else {}
+    gezeigt = zugriff.get("shown", zugriff.get("gezeigt"))
+    zugriff["shown"] = gezeigt if isinstance(gezeigt, list) else []
+    ergebnis["before"] = zugriff
+    return ergebnis
+
+
 class ViMcpConnector(BaseConnector):
     """Credentials keys: token (Bearer der Instanz)."""
 
@@ -92,7 +113,7 @@ class ViMcpConnector(BaseConnector):
         if self.session_id:
             return {}
         return await self._rpc(client, "initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                                                      "clientInfo": {"name": f"centralstation-{INSTANZ}", "version": "1"}})
+                                                      "clientInfo": {"name": f"centralstation-{INSTANZ}", "version": "2"}})
 
     async def werkzeug(self, name: str, argumente: dict, timeout: float = 20.0) -> str:
         """Ein vi-mcp-Werkzeug aufrufen → Text der Antwort. Fehler als ViMcpFehler."""
@@ -123,11 +144,11 @@ class ViMcpConnector(BaseConnector):
         if kontext_hashtags:
             arg["kontext_hashtags"] = kontext_hashtags       # ab vi-mcp 0.2.0; 0.1.x ignoriert unbekannte Felder nicht
         try:
-            return await self.werkzeug_json("vi_vorher", arg)
+            return normalisiere_vorher(await self.werkzeug_json("vi_vorher", arg))
         except ViMcpFehler as e:
             if kontext_hashtags and "kontext_hashtags" in str(e):
                 arg.pop("kontext_hashtags")
-                return await self.werkzeug_json("vi_vorher", arg)
+                return normalisiere_vorher(await self.werkzeug_json("vi_vorher", arg))
             raise
 
     async def nachher(self, tool: str, args: dict, ok: bool, dauer_ms: int, vorher_id: str | None = None,
@@ -185,7 +206,7 @@ class ViMcpConnector(BaseConnector):
         try:
             async with self._client(timeout=15.0) as client:
                 init = await self._rpc(client, "initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                                                              "clientInfo": {"name": "centralstation-test", "version": "1"}})
+                                                              "clientInfo": {"name": "centralstation-test", "version": "2"}})
                 res = await self._rpc(client, "tools/call", {"name": "vi_status", "arguments": {}})
             info = init.get("serverInfo") or {}
             status = antwort_text(res)

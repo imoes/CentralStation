@@ -1,6 +1,9 @@
 """Brücke zum Kollektiv-Gedächtnis vi-mcp (Konnektor vi_mcp, vi_bruecke.py) — reine Teile."""
 from types import SimpleNamespace
 
+import httpx
+import pytest
+
 from app.services.connectors import vi_mcp
 from app.services.log_watch import vi_bruecke as vb
 
@@ -60,12 +63,12 @@ def test_reize_filter_und_abschnitt():
     assert reize == ["host:cue0111.example.com", "muster:7c74c2c5c67f9cf3", "thema:timeout"]
     assert vb.filter_andere(reize) == ("(host:cue0111.example.com OR muster:7c74c2c5c67f9cf3 OR thema:timeout) "
                                        "!instanz:centralstation !art:antwort !art:erfahrung")
-    a = vb.abschnitt({"hinweise": ["Gelernt: cue0111 trägt CUE Print"]}, "2 Objekte zu …:\n  [erkenntnis:1] x", None)
+    a = vb.abschnitt({"hints": ["Gelernt: cue0111 trägt CUE Print"]}, "2 Objekte zu …:\n  [erkenntnis:1] x", None)
     assert "Kollektiv-Gedächtnis" in a and "cue0111 trägt CUE Print" in a and "[erkenntnis:1] x" in a
-    a2 = vb.abschnitt({"hinweise": ["[Selbst] Ich bin die VI …", "Im Langzeitlager passen: 3 Objekte", "echt"]}, "", None)
+    a2 = vb.abschnitt({"hints": ["[Selbst] Ich bin die VI …", "Im Langzeitlager passen: 3 Objekte", "echt"]}, "", None)
     assert "[Selbst]" not in a2 and "Langzeitlager" not in a2 and "echt" in a2      # vi-mcp ≥ 0.4.0 / 0.10.0
     assert "nicht erreichbar: HTTP 503" in vb.abschnitt(None, "", "HTTP 503")
-    assert "nichts bekannt" in vb.abschnitt({"hinweise": []}, "nichts im Gedächtnis zu „x“", None)
+    assert "nichts bekannt" in vb.abschnitt({"hints": []}, "nichts im Gedächtnis zu „x“", None)
 
 
 def test_antworten_deutsch_und_englisch():
@@ -80,7 +83,7 @@ def test_antworten_deutsch_und_englisch():
     assert vb.abgelehnt(a) and a == "Hashtags fehlen"                       # isError zählt, egal welche Sprache
     assert not vb.abgelehnt(antwort_text({"content": [{"type": "text", "text": "learned"}], "isError": False}))
     assert not vb.kein_fallwissen("Learned [erkenntnis:x] (from claude-code): ORA-12541 auf cue0149")
-    t = vb.abschnitt({"hinweise": ["[Self] I am the VI", "Learned: ORA-12541 auf cue0149"]},
+    t = vb.abschnitt({"hints": ["[Self] I am the VI", "Learned: ORA-12541 auf cue0149"]},
                      "nothing in memory for “host:x”", None)
     assert "ORA-12541" in t and "[Self]" not in t and "nothing in memory" not in t
 
@@ -92,23 +95,23 @@ _NACHFRAGE = "Did one of these help or mislead you? vi_feedback(helped=[ids], wr
 
 
 def test_abschnitt_bittet_um_rueckmeldung_nur_bei_gezeigten_ids():
-    a = vb.abschnitt({"hinweise": [_H1, _H2, _NACHFRAGE]}, "", None)
+    a = vb.abschnitt({"hints": [_H1, _H2, _NACHFRAGE]}, "", None)
     assert "erkenntnis:e490e73f326cffcc81c52775" in a and "regel:ce8055307c5b69751c8449f1" in a
     assert "vi_feedback(" not in a                       # die Analyse-KI hat das Werkzeug nicht
     assert vb.RUECKMELDUNG_ZEILE in a and "nie pauschal alle" in a
     # nur Treffer aus vi_erinnere (bucht vi-mcp nicht als gezeigt) → keine Bitte
-    b = vb.abschnitt({"hinweise": ["Gelernt ohne ID"]}, "1 object:\n  [erkenntnis:aaaaaaaaaaaa] x", None)
+    b = vb.abschnitt({"hints": ["Gelernt ohne ID"]}, "1 object:\n  [erkenntnis:aaaaaaaaaaaa] x", None)
     assert vb.RUECKMELDUNG_ZEILE not in b
-    assert vb.RUECKMELDUNG_ZEILE not in vb.abschnitt({"hinweise": []}, "", None)
+    assert vb.RUECKMELDUNG_ZEILE not in vb.abschnitt({"hints": []}, "", None)
 
 
 def test_gezeigte_ids_nur_aus_zugriff_und_im_prompt():
-    v = {"hinweise": [_H1], "zugriff": {"gezeigt": ["erkenntnis:e490e73f326cffcc81c52775",
+    v = {"hints": [_H1], "before": {"shown": ["erkenntnis:e490e73f326cffcc81c52775",
                                                     "erkenntnis:ffffffffffffffffffffffff"]}}
     text = vb.abschnitt(v, "", None)
     # die zweite ID bucht vi-mcp als gezeigt, sie steht aber nicht im Prompt (Zeile gekürzt/gefiltert)
     assert vb.gezeigte_ids(v, text) == ["erkenntnis:e490e73f326cffcc81c52775"]
-    assert vb.gezeigte_ids("text", text) == [] and vb.gezeigte_ids({"hinweise": []}, text) == []
+    assert vb.gezeigte_ids("text", text) == [] and vb.gezeigte_ids({"hints": []}, text) == []
 
 
 def test_auswahl_verwirft_ungezeigte_und_widerspruechliche_ids():
@@ -206,3 +209,80 @@ def test_konnektor_schickt_before_id_nur_wenn_bekannt(monkeypatch):
     asyncio.run(k.rueckmeldung([], ["regel:b"]))
     assert gesendet == [("vi_feedback", {"helped": ["erkenntnis:a"], "wrong": [], "before_id": "v9"}),
                         ("vi_feedback", {"helped": [], "wrong": ["regel:b"]})]
+
+
+@pytest.mark.parametrize("form", ["legacy", "dual", "alias-only", "english", "empty-english"])
+def test_vi_before_feedback_kompatibel(monkeypatch, form):
+    """Echter MCP-Client + Analyse-Brücke: dieselbe Aktion vom Hinweis bis zum Feedback."""
+    import asyncio
+    import json
+
+    oid = "insight:aaaaaaaaaaaa"
+    unbekannt = "insight:bbbbbbbbbbbb"
+    action = "1234567890abcdef"
+    hints = [f"Learned [{oid}] example"]
+    old = {"vorher_id": action, "hinweise": hints, "zugriff": {"gezeigt": [oid]}}
+    access = {"shown": [oid]}
+    new = {"before_id": action, "hints": hints, "before": access}
+    if form == "legacy":
+        wire = old
+    elif form == "dual":
+        # 0.87.0 aliases only the top level; zugriff contains shown, NOT gezeigt.
+        wire = {**old, **new, "zugriff": access}
+    elif form == "alias-only":
+        wire = {**old, "zugriff": access}
+    elif form == "empty-english":
+        # Presence, not truthiness: a stale alias must not resurrect an unshown ID.
+        wire = {**old, **new, "before": {"shown": []}}
+    else:
+        wire = new
+    calls = []
+
+    def handler(request):
+        msg = json.loads(request.content)
+        method = msg["method"]
+        params = msg["params"]
+        if method == "initialize":
+            calls.append((method, params["clientInfo"]))
+            result = {"serverInfo": {"version": "0.87.0"}}
+        else:
+            name = params["name"]
+            calls.append((name, params["arguments"]))
+            answer = json.dumps(wire) if name == "vi_vorher" else "feedback recorded"
+            result = {"content": [{"type": "text", "text": answer}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": result},
+                              headers={"Mcp-Session-Id": "test"})
+
+    k = vi_mcp.ViMcpConnector("http://test/mcp", {"token": "test"})
+    monkeypatch.setattr(k, "_client", lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mit_fake(monkeypatch, k)
+
+    async def lokaler_kontext(*a, **kw):
+        return "", {"quelle": "lokal"}
+
+    monkeypatch.setattr(vb, "lokaler_kontext", lokaler_kontext)
+    fall = {"start": "host:x", "hosts": ["x"]}
+    text, action_id, shown = asyncio.run(vb.vor_analyse(fall))
+    assert action_id == action and oid in text
+    assert shown == ([] if form == "empty-english" else [oid])
+    verdict = {"befund": "ki:1", "titel": "t", "vi_half": [oid, unbekannt]}
+    feedback = asyncio.run(vb.nach_analyse(fall, verdict, 42, action_id, shown))
+    assert calls[0] == ("initialize", {"name": "centralstation-centralstation", "version": "2"})
+    assert calls[2][0] == "vi_nachher" and calls[2][1]["vorher_id"] == action
+    if form == "empty-english":
+        assert feedback is None and len(calls) == 3
+    else:
+        assert feedback["half"] == [oid] and unbekannt in feedback["verworfen"]
+        assert calls[3] == ("vi_feedback", {"helped": [oid], "wrong": [], "before_id": action})
+        assert len(calls) == 4
+
+
+def test_vi_before_normalisierung_bevorzugt_englische_felder():
+    old = {"vorher_id": "old", "hinweise": ["stale"], "zugriff": {"gezeigt": ["old"]}}
+    wire = {**old, "before_id": None, "hints": [], "before": {"shown": [], "gezeigt": ["old"]}}
+    normalized = vi_mcp.normalisiere_vorher(wire)
+    assert normalized["before_id"] is None and normalized["hints"] == []
+    assert normalized["before"]["shown"] == []
+    assert wire["before"] == {"shown": [], "gezeigt": ["old"]}  # no mutation
+    assert vi_mcp.normalisiere_vorher("text") == "text"
+    assert vi_mcp.normalisiere_vorher({"before": None, "zugriff": old["zugriff"]})["before"]["shown"] == []

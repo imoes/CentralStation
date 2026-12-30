@@ -120,12 +120,12 @@ def kein_fallwissen(hinweis: str) -> bool:
 
 
 def gezeigte_ids(vorher: dict | str | None, text: str) -> list[str]:
-    """IDs der Hinweise, die vi_before als gezeigt bucht (zugriff.gezeigt) UND die im Prompt-Abschnitt stehen —
+    """IDs der Hinweise, die vi_before als gezeigt bucht (before.shown) UND die im Prompt-Abschnitt stehen —
     nur auf diese kann vi_feedback buchen. Rein — testbar."""
     if not isinstance(vorher, dict):
         return []
     im_text = set(_HINWEIS_ID.findall(text or ""))
-    return [i for i in dict.fromkeys(str(x) for x in ((vorher.get("zugriff") or {}).get("gezeigt") or [])) if i in im_text]
+    return [i for i in dict.fromkeys(str(x) for x in ((vorher.get("before") or {}).get("shown") or [])) if i in im_text]
 
 
 def auswahl(gezeigt: list[str], half, falsch) -> tuple[list[str], list[str], dict[str, str]]:
@@ -219,7 +219,7 @@ def abschnitt(vorher: dict | str | None, erinnert: str, fehler: str | None, quel
     if fehler:
         z.append(f"  nicht erreichbar: {fehler}")
         return "\n".join(z)
-    hinweise = (vorher or {}).get("hinweise") if isinstance(vorher, dict) else None
+    hinweise = (vorher or {}).get("hints") if isinstance(vorher, dict) else None
     # kein Fallwissen: „[Selbst] …“ (Selbst-Erzählung der VI, vi-mcp ≥ 0.4.0) und „Im Langzeitlager passen: …“
     # (seit 0.10.0: ≥ 180 Tage unbenutzte Einträge — zu alt für die Lage)
     gezeigt = [h for h in (hinweise or []) if not kein_fallwissen(h)][:6]
@@ -249,7 +249,7 @@ async def vor_analyse(fall: dict, lage: dict | None = None) -> tuple[str, str | 
         # Wissen: lokale VI, sonst Firmennetz (Nutzer 13.11.); Hinweise und Erfahrungen bleiben zentral (vorher/nachher)
         er, quelle = await lokaler_kontext(reize, limit=6)
         text = abschnitt(v, er, None, quelle)
-        return text, (v.get("vorher_id") if isinstance(v, dict) else None), gezeigte_ids(v, text)
+        return text, (v.get("before_id") if isinstance(v, dict) else None), gezeigte_ids(v, text)
     except ViMcpFehler as e:
         log.warning("vi-mcp vor Analyse: %s", e)
         return abschnitt(None, "", str(e)), None, []
